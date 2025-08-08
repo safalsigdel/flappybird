@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>3D Flappy Bird — solid collision</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body {
+      margin: 0; height: 100%; overflow: hidden;
+      background: radial-gradient(1200px 700px at 50% 20%, #133056 0%, #0a1022 60%, #070b15 100%);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial;
+    }
+    canvas { display: block; }
+    .hud { position: fixed; inset: 0; pointer-events: none; }
+    .score {
+      position: absolute; top: 16px; left: 16px;
+      font-weight: 800; font-size: 22px; color: #eef6ff;
+      text-shadow: 0 2px 8px rgba(0,0,0,0.6); letter-spacing: 0.5px;
+    }
+    .sound-btn, .pause-btn {
+      position: absolute; top: 12px; pointer-events: auto; cursor: pointer;
+      font-size: 18px; line-height: 1; padding: 8px 10px; border-radius: 10px;
+      background: rgba(8,12,24,0.65); color: #e9f1ff;
+      border: 1px solid rgba(255,255,255,0.15);
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35); backdrop-filter: blur(6px);
+    }
+    .sound-btn { right: 12px; }
+    .pause-btn { right: 58px; }
+    .center { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
+    .panel {
+      background: rgba(8,12,24,0.65);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 12px; padding: 18px 20px; color: #e9f1ff;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35); backdrop-filter: blur(6px);
+      text-align: center; pointer-events: auto;
+    }
+    .title { font-size: 28px; font-weight: 800; margin: 0 0 6px 0; letter-spacing: 0.4px; }
+    .subtitle { font-size: 14px; opacity: 0.95; margin: 0 0 12px 0; }
+    .btn {
+      display: inline-block; font-weight: 700; padding: 10px 14px;
+      border-radius: 10px; background: #5db0ff; color: #0b1a30;
+      text-decoration: none; border: none; cursor: pointer; margin-top: 6px;
+      box-shadow: 0 6px 16px rgba(93,176,255,0.35);
+    }
+    .btn:hover { filter: brightness(1.05); }
+    .muted { opacity: 0.85; font-size: 12px; margin-top: 8px; }
+    .hidden { display: none; }
+    .footer {
+      position: absolute; bottom: 12px; width: 100%; display: grid; place-items: center;
+      color: #d3e6ff; font-size: 12px; opacity: 0.7; text-shadow: 0 1px 4px rgba(0,0,0,0.5);
+      pointer-events: none;
+    }
+    .flash {
+      animation: flash 200ms ease-out;
+    }
+    @keyframes flash {
+      0% { background-color: rgba(255,0,40,0.0); }
+      30% { background-color: rgba(255,0,40,0.35); }
+      100% { background-color: rgba(255,0,40,0.0); }
+    }
+  </style>
+</head>
+<body>
+  <div class="hud" id="overlay">
+    <div class="score" id="scoreEl">Score: 0</div>
+    <button id="pauseBtn" class="pause-btn" aria-label="Pause/Resume">⏸️</button>
+    <button id="soundBtn" class="sound-btn" aria-label="Toggle sound">🔊</button>
+    <div class="center">
+      <div id="menuPanel" class="panel">
+        <h1 class="title">3D Flappy Bird</h1>
+        <p class="subtitle">Space / Tap to flap. Pass the gaps. Touch a building = Game Over.</p>
+        <button id="startBtn" class="btn">Start</button>
+        <div class="muted">P: Pause • R: Restart</div>
+      </div>
+      <div id="gameOverPanel" class="panel hidden">
+        <h1 class="title">Game Over</h1>
+        <p class="subtitle" id="finalScore">Score: 0</p>
+        <button id="restartBtn" class="btn">Restart</button>
+        <div class="muted">Tip: Feather your taps near the gap.</div>
+      </div>
+    </div>
+    <div class="footer">Built for the browser — no installs needed.</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.159.0/build/three.module.js';
+
+    // ====== SOUND (minimal, no assets) ======
+    const SFX = (() => {
+      let ctx, gain, muted = false;
+      function arm() {
+        if (ctx) return;
+        const AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        gain = ctx.createGain();
+        gain.gain.value = muted ? 0 : 0.8;
+        gain.connect(ctx.destination);
+      }
+      function toggleMute() { muted = !muted; if (gain) gain.gain.value = muted ? 0 : 0.8; return muted; }
+      function isMuted() { return muted; }
+      function now(){ return ctx?.currentTime || 0; }
+      function blip(f1, f2, d=0.12, type='triangle', g=0.06){
+        if (!ctx || muted) return;
+        const t=now(), o=ctx.createOscillator(), vg=ctx.createGain();
+        o.type=type; o.frequency.setValueAtTime(f1, t); o.frequency.linearRampToValueAtTime(f2, t+d);
+        vg.gain.setValueAtTime(g, t); vg.gain.linearRampToValueAtTime(0.0001, t+d);
+        o.connect(vg).connect(gain); o.start(t); o.stop(t+d+0.02);
+      }
+      function noise(d=0.18, cutoff=600, g=0.07){
+        if (!ctx || muted) return;
+        const t=now(), buf=ctx.createBuffer(1, Math.floor(ctx.sampleRate*d), ctx.sampleRate);
+        const data=buf.getChannelData(0); for (let i=0;i<data.length;i++) data[i]=(Math.random()*2-1)*0.6;
+        const src=ctx.createBufferSource(); src.buffer=buf;
+        const f=ctx.createBiquadFilter(); f.type='lowpass'; f.frequency.value=cutoff;
+        const vg=ctx.createGain(); vg.gain.value=g; vg.gain.linearRampToValueAtTime(0.0001, t+d);
+        src.connect(f).connect(vg).connect(gain); src.start(t);
+      }
+      return {
+        arm,
+        toggleMute, isMuted,
+        flap(){ blip(700, 950, 0.09, 'square', 0.05); },
+        point(){ blip(900, 1400, 0.12, 'triangle', 0.06); },
+        hit(){ noise(0.2, 500, 0.08); blip(220, 110, 0.18, 'sawtooth', 0.04); },
+        start(){ blip(450, 800, 0.14, 'triangle', 0.05); }
+      };
+    })();
+
+    // ====== TUNABLES ======
+    const GRAVITY = -18;
+    const FLAP_STRENGTH = 8.5;
+    const PIPE_SPEED = 7.5;
+    const PIPE_INTERVAL = 1.4;
+    const GAP_HEIGHT = 4.2;
+    const PIPE_WIDTH = 2.2;
+    const PIPE_DEPTH = 8;
+    const WORLD_FLOOR_Y = -6.5;
+    const WORLD_CEIL_Y = 10;
+    const BIRD_RADIUS = 0.45;
+    const SPAWN_X = 20;
+    const DESPAWN_X = -22;
+    const MAX_DT = 0.033;
+
+    // ====== DOM ======
+    const overlay = document.getElementById('overlay');
+    const scoreEl = document.getElementById('scoreEl');
+    const startBtn = document.getElementById('startBtn');
+    const restartBtn = document.getElementById('restartBtn');
+    const menuPanel = document.getElementById('menuPanel');
+    const gameOverPanel = document.getElementById('gameOverPanel');
+    const finalScore = document.getElementById('finalScore');
+    const soundBtn = document.getElementById('soundBtn');
+    const pauseBtn = document.getElementById('pauseBtn');
+
+    // ====== THREE BASICS ======
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(0x0a1022, 30, 60);
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 200);
+    camera.position.set(6.5, 0.8, 10);
+    camera.lookAt(0, 0.5, 0);
+
+    scene.add(new THREE.AmbientLight(0x8fb3ff, 0.35));
+    const sun = new THREE.DirectionalLight(0xffffff, 0.95);
+    sun.position.set(5, 12, 6);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 60;
+    sun.shadow.camera.left = -20;
+    sun.shadow.camera.right = 20;
+    sun.shadow.camera.top = 20;
+    sun.shadow.camera.bottom = -20;
+    scene.add(sun);
+
+    // ====== WORLD ======
+    const groundGeo = new THREE.PlaneGeometry(200, 200);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x0b1b2f, roughness: 0.9, metalness: 0.0 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = WORLD_FLOOR_Y - 0.5;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    const sideMat = new THREE.MeshStandardMaterial({ color: 0x0f2748, roughness: 1.0 });
+    const wallGeo = new THREE.BoxGeometry(200, 40, 1);
+    const wallLeft = new THREE.Mesh(wallGeo, sideMat); wallLeft.position.set(0, 0, -10);
+    const wallRight = wallLeft.clone(); wallRight.position.z = 10;
+    scene.add(wallLeft, wallRight);
+
+    // Stars
+    const starGeo = new THREE.BufferGeometry();
+    const starsCount = 400;
+    const pos = new Float32Array(starsCount * 3);
+    for (let i = 0; i < starsCount; i++) {
+      pos[i*3+0] = (Math.random() - 0.2) * 120;
+      pos[i*3+1] = Math.random() * 30 - 5;
+      pos[i*3+2] = (Math.random() - 0.5) * 18;
+    }
+    starGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xaad6ff, size: 0.06, transparent: true, opacity: 0.7 }));
+    scene.add(stars);
+
+    // ====== BIRD ======
+    const bird = (() => {
+      const g = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.SphereGeometry(BIRD_RADIUS, 24, 16),
+        new THREE.MeshStandardMaterial({ color: 0xffe86b, roughness: 0.6, metalness: 0.1 })
+      );
+      body.castShadow = true; g.add(body);
+      const beak = new THREE.Mesh(
+        new THREE.ConeGeometry(0.18, 0.38, 12),
+        new THREE.MeshStandardMaterial({ color: 0xff9f3c, roughness: 0.6 })
+      );
+      beak.rotation.z = Math.PI / 2; beak.position.set(BIRD_RADIUS + 0.22, 0, 0);
+      beak.castShadow = true; g.add(beak);
+      const wingGeo = new THREE.BoxGeometry(0.14, 0.42, 0.6);
+      const wingMat = new THREE.MeshStandardMaterial({ color: 0xfff3a6, roughness: 0.7 });
+      const wingL = new THREE.Mesh(wingGeo, wingMat), wingR = new THREE.Mesh(wingGeo, wingMat);
+      wingL.position.set(-0.05, 0, 0.45); wingR.position.set(-0.05, 0, -0.45);
+      wingL.castShadow = wingR.castShadow = true; g.add(wingL, wingR);
+
+      g.position.set(-4.5, 0.5, 0);
+      scene.add(g);
+      return g;
+    })();
+    let vy = 0;
+
+    // ====== PIPES ======
+    const pipes = [];
+    const pipeMat = new THREE.MeshStandardMaterial({ color: 0x65d66a, roughness: 0.7, metalness: 0.05 });
+    const capMat = new THREE.MeshStandardMaterial({ color: 0x57ba5c, roughness: 0.8 });
+
+    function createPipePair(centerY) {
+      const thickness = PIPE_WIDTH, depth = PIPE_DEPTH;
+
+      const topSegH = Math.max(0.5, WORLD_CEIL_Y - (centerY + GAP_HEIGHT/2));
+      const botSegH = Math.max(0.5, (centerY - GAP_HEIGHT/2) - (WORLD_FLOOR_Y));
+
+      const topGeo = new THREE.BoxGeometry(thickness, topSegH, depth);
+      const botGeo = new THREE.BoxGeometry(thickness, botSegH, depth);
+      const capGeo = new THREE.BoxGeometry(thickness + 0.3, 0.5, depth + 0.2);
+
+      const top = new THREE.Mesh(topGeo, pipeMat);
+      const bot = new THREE.Mesh(botGeo, pipeMat);
+      const topCap = new THREE.Mesh(capGeo, capMat);
+      const botCap = new THREE.Mesh(capGeo, capMat);
+
+      // IMPORTANT: Place children relative to group origin (x=0). Group carries the world x.
+      top.position.set(0, centerY + GAP_HEIGHT/2 + topSegH/2, 0);
+      bot.position.set(0, centerY - GAP_HEIGHT/2 - botSegH/2, 0);
+      topCap.position.set(0, centerY + GAP_HEIGHT/2 + 0.25, 0);
+      botCap.position.set(0, centerY - GAP_HEIGHT/2 - 0.25, 0);
+
+      [top, bot, topCap, botCap].forEach(m => { m.castShadow = true; m.receiveShadow = true; });
+
+      const g = new THREE.Group();
+      g.add(top, bot, topCap, botCap);
+      g.position.set(SPAWN_X, 0, 0);
+      g.userData = {
+        centerY, gap: GAP_HEIGHT, width: PIPE_WIDTH, scored: false
+      };
+      scene.add(g);
+      return g;
+    }
+
+    // ====== STATE ======
+    let started = false, paused = false, gameOver = false;
+    let score = 0, spawnTimer = 0;
+
+    // ====== UI ======
+    function setScore(s){ score = s; scoreEl.textContent = `Score: ${score}`; }
+    function showMenu(){ menuPanel.classList.remove('hidden'); gameOverPanel.classList.add('hidden'); }
+    function showGameOver(){ finalScore.textContent = `Score: ${score}`; gameOverPanel.classList.remove('hidden'); menuPanel.classList.add('hidden'); }
+    function hidePanels(){ menuPanel.classList.add('hidden'); gameOverPanel.classList.add('hidden'); }
+    function flashOverlay(){
+      overlay.classList.remove('flash'); void overlay.offsetWidth; overlay.classList.add('flash');
+    }
+
+    // ====== INPUT ======
+    function onFirstInteract(){ SFX.arm(); }
+    function flap(){
+      if (gameOver) return;
+      started = true;
+      if (paused) return;
+      vy = FLAP_STRENGTH;
+      bird.rotation.z = THREE.MathUtils.lerp(bird.rotation.z, Math.PI * 0.12, 0.6);
+      SFX.flap();
+    }
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') { e.preventDefault(); onFirstInteract(); flap(); }
+      if (e.code === 'KeyR') { e.preventDefault(); onFirstInteract(); restart(); }
+      if (e.code === 'KeyP') { e.preventDefault(); onFirstInteract(); togglePause(); }
+    });
+    window.addEventListener('pointerdown', () => {
+      onFirstInteract();
+      if (!started && !gameOver) { hidePanels(); started = true; SFX.start(); }
+      else if (gameOver) { restart(); return; }
+      flap();
+    });
+    startBtn.addEventListener('click', () => { onFirstInteract(); hidePanels(); started = true; SFX.start(); });
+    restartBtn.addEventListener('click', () => { onFirstInteract(); restart(); });
+
+    function togglePause(){ if (!started || gameOver) return; paused = !paused; }
+    pauseBtn.addEventListener('click', () => { onFirstInteract(); togglePause(); pauseBtn.textContent = paused ? '▶️' : '⏸️'; });
+    soundBtn.addEventListener('click', () => { onFirstInteract(); const m=SFX.toggleMute(); soundBtn.textContent = m ? '🔇' : '🔊'; });
+
+    // ====== COLLISION (robust gap test) ======
+    function collidesWithPipe(g){
+      const pipeX = g.position.x;
+      const halfW = g.userData.width / 2;
+      const left = pipeX - halfW;
+      const right = pipeX + halfW;
+
+      const gapTop = g.userData.centerY + g.userData.gap / 2;
+      const gapBot = g.userData.centerY - g.userData.gap / 2;
+
+      const bx = bird.position.x;
+      const by = bird.position.y;
+      const r = BIRD_RADIUS;
+
+      // Horizontal overlap (circle vs slab)
+      if (bx + r > left && bx - r < right) {
+        // Vertical outside gap (circle vs gap)
+        if (by - r < gapBot || by + r > gapTop) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // ====== LOOP ======
+    const clock = new THREE.Clock();
+    function animate(){
+      requestAnimationFrame(animate);
+      let dt = clock.getDelta(); if (dt > MAX_DT) dt = MAX_DT;
+
+      if (!paused && started && !gameOver) {
+        // Physics
+        vy += GRAVITY * dt;
+        bird.position.y += vy * dt;
+        bird.rotation.z = THREE.MathUtils.lerp(bird.rotation.z, -Math.PI * 0.08, 0.02);
+
+        // Bounds
+        if (bird.position.y > WORLD_CEIL_Y - 1) {
+          bird.position.y = WORLD_CEIL_Y - 1; vy = Math.min(0, vy);
+        }
+        if (byBelowFloor()) { bird.position.y = WORLD_FLOOR_Y + BIRD_RADIUS; endGame(); }
+
+        // Spawn
+        spawnTimer += dt;
+        if (spawnTimer >= PIPE_INTERVAL) {
+          spawnTimer = 0;
+          const rangeTop = WORLD_CEIL_Y - 2.5;
+          const rangeBot = WORLD_FLOOR_Y + 2.5;
+          const centerY = THREE.MathUtils.randFloat(rangeBot + GAP_HEIGHT/2, rangeTop - GAP_HEIGHT/2);
+          pipes.push(createPipePair(centerY));
+        }
+
+        // Move, collide, score
+        const birdX = bird.position.x;
+        for (let i = pipes.length - 1; i >= 0; i--) {
+          const g = pipes[i];
+          g.position.x -= PIPE_SPEED * dt;
+
+          if (collidesWithPipe(g)) { endGame(); break; }
+
+          const passedX = g.position.x + (PIPE_WIDTH/2) < birdX - BIRD_RADIUS;
+          if (!g.userData.scored && passedX) {
+            g.userData.scored = true;
+            setScore(score + 1); SFX.point();
+          }
+
+          if (g.position.x < DESPAWN_X) {
+            scene.remove(g); pipes.splice(i, 1);
+          }
+        }
+
+        // Parallax
+        stars.position.x -= (PIPE_SPEED * 0.08) * dt;
+        if (stars.position.x < -30) stars.position.x = 0;
+      }
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    function byBelowFloor(){ return bird.position.y < WORLD_FLOOR_Y + BIRD_RADIUS; }
+
+    function endGame(){
+      if (gameOver) return;
+      gameOver = true; started = false; paused = false;
+      flashOverlay(); showGameOver(); vy = Math.min(vy, -4); SFX.hit();
+      pauseBtn.textContent = '⏸️';
+    }
+
+    function restart(){
+      for (const g of pipes) scene.remove(g);
+      pipes.length = 0;
+      vy = 0; bird.position.set(-4.5, 0.5, 0); bird.rotation.set(0,0,0);
+      setScore(0); spawnTimer = 0;
+      gameOver = false; started = true; paused = false;
+      hidePanels(); SFX.start(); overlay.classList.remove('flash');
+      pauseBtn.textContent = '⏸️';
+    }
+
+    // ====== RESIZE ======
+    function onResize(){
+      const w = window.innerWidth, h = window.innerHeight;
+      camera.aspect = w / h; camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+    window.addEventListener('resize', onResize);
+
+    // Start in menu
+    showMenu();
+  </script>
+</body>
+</html>
